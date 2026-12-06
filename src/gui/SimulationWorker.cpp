@@ -537,6 +537,7 @@ void SimulationWorker::run() {
         statistics.insert("compute_backend", QStringLiteral("cpu"));
         if (request_.use_cuda) {
             statistics.insert("compute_backend", QStringLiteral("cuda"));
+            statistics.insert("cuda_precision", QStringLiteral("mixed_fp32_fp64"));
             statistics.insert("cuda_device", QString::fromStdString(cuda_device));
         }
         statistics.insert("dynamics", dynamics_to_json(request_.dynamics));

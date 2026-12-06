@@ -16,7 +16,6 @@ set(
 )
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
-find_package(Matplot++ CONFIG REQUIRED)
 
 find_path(
         EXPRTK_INCLUDE_DIR
@@ -93,6 +92,11 @@ if(BM_ENABLE_CUDA)
     target_compile_definitions(brownian-motor PRIVATE BM_CUDA=1)
 endif()
 
+if (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    set_property(SOURCE src/core/ExpressionEvaluator.cpp
+            APPEND PROPERTY COMPILE_OPTIONS /bigobj)
+endif()
+
 target_include_directories(brownian-motor PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${EXPRTK_INCLUDE_DIR}
@@ -100,9 +104,6 @@ target_include_directories(brownian-motor PRIVATE
 
 target_link_libraries(brownian-motor PRIVATE
         Qt6::Widgets
-
-        Matplot++::cimg
-        Matplot++::matplot
 )
 
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

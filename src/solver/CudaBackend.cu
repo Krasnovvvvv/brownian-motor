@@ -44,7 +44,7 @@ namespace bm_cuda {
 
     void Destroy::operator()(Context *p) const noexcept { delete p; }
 
-__global__ void seed_rng(Random *rng, Random *mod, Particle *p, Config c, std::size_t n, unsigned long long seed) {
+    __global__ void seed_rng(Random *rng, Random *mod, Particle *p, Config c, std::size_t n, unsigned long long seed) {
         auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
         if (i < n) {
             curand_init(seed, i, 0, rng + i);
@@ -71,17 +71,18 @@ __global__ void seed_rng(Random *rng, Random *mod, Particle *p, Config c, std::s
         h->factors.allocate(1024);
         h->invalid.allocate(1);
         if (c.stochastic) h->mod.allocate(n);
-        seed_rng<<<(n - 1) / 128 + 1,128>>>(h->rng.p, h->mod.p, h->particles.p, c, n, seed);
+        seed_rng<<<(n - 1) / 256 + 1,256>>>(h->rng.p, h->mod.p, h->particles.p, c, n, seed);
         check(cudaGetLastError());
         return h;
     }
 
-__device__ double force(Config c, const Segment *seg, std::size_t ns, const double *y, double x, double g) {
-        x -= c.period * floor(x / c.period);
+    __device__ float force(Config c, const Segment *seg, std::size_t ns, const double *y, double x, double g) {
+        x = c.period == 1.0 ? x - floor(x) : x - c.period * floor(x / c.period);
         if (!ns) {
-            constexpr double tau = 6.2831853071795864769;
-            double a = cos(tau * x);
-            return -g * (tau * c.v1 * a + 2 * tau * c.v2 * (2 * a * a - 1));
+            constexpr float tau = 6.2831853071795864769f;
+            const float a = cosf(tau * static_cast<float>(x));
+            return -static_cast<float>(g) * (tau * static_cast<float>(c.v1) * a
+                                             + 2.f * tau * static_cast<float>(c.v2) * (2.f * a * a - 1.f));
         }
         std::size_t lo = 0, hi = ns;
         while (hi - lo > 1) {
@@ -91,21 +92,20 @@ __device__ double force(Config c, const Segment *seg, std::size_t ns, const doub
         }
         auto row = seg[lo];
         const auto *a = y + row.offset;
-        if (row.constant) return -g * a[0];
+        if (row.constant) return -static_cast<float>(g) * static_cast<float>(a[0]);
         double u = (x - row.left) * row.inv;
-        if (u <= 0) return -g * a[0];
-        if (u >= row.intervals) return -g * a[c.piecewise ? row.intervals : 0];
+        if (u <= 0) return -static_cast<float>(g) * static_cast<float>(a[0]);
+        if (u >= row.intervals) return -static_cast<float>(g) * static_cast<float>(a[c.piecewise ? row.intervals : 0]);
         auto i = static_cast<std::size_t>(u);
-        double t = u - i;
-        double value = ((a[i] <= 0 && a[i + 1] >= 0) || (a[i] >= 0 && a[i + 1] <= 0))
-                           ? t * a[i + 1] + (1 - t) * a[i]
-                           : a[i] + t * (a[i + 1] - a[i]);
-        return -g * value;
+        const float t = static_cast<float>(u - i);
+        const float left = static_cast<float>(a[i]);
+        const float right = static_cast<float>(a[i + 1]);
+        return -static_cast<float>(g) * ((1.f - t) * left + t * right);
     }
 
-__global__ void evolve(Config c, const Segment *seg, std::size_t ns, const double *y,
-                       Particle *p, Random *rng, Random *mod, std::size_t n, const double *factors,
-                       std::size_t steps, std::size_t first, std::size_t burn, int *invalid) {
+    __global__ void evolve(Config c, const Segment *seg, std::size_t ns, const double *y,
+                           Particle *p, Random *rng, Random *mod, std::size_t n, const double *factors,
+                           std::size_t steps, std::size_t first, std::size_t burn, int *invalid) {
         auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
         if (i >= n) return;
         auto z = p[i];
@@ -119,29 +119,33 @@ __global__ void evolve(Config c, const Segment *seg, std::size_t ns, const doubl
                 z.in_a = z.in_a ? u < c.paa : u >= c.pbb;
                 g = z.in_a ? c.fa : c.fb;
             } else g = factors[j];
-            const double f = force(c, seg, ns, y, z.x, g);
+            const float f = force(c, seg, ns, y, z.x, g);
             if (c.inertial) {
-                auto u = curand_normal2_double(&r);
-                double ex = c.xx * u.x + c.xy * u.y, ev = c.vx * u.x + c.vy * u.y;
-                double xp = z.x + (c.B * z.v + c.C * f + ex);
+                const auto u = curand_normal2(&r);
+                const float B = float(c.B), C = float(c.C), a = float(c.a), q = float(c.q);
+                const float v = float(z.v), d = float(z.d);
+                const float ex = float(c.xx) * u.x + float(c.xy) * u.y;
+                const float ev = float(c.vx) * u.x + float(c.vy) * u.y;
+                const double xp = z.x + double(B * v + C * f + ex);
                 if (!isfinite(xp)) {
                     atomicExch(invalid, 1);
                     return;
                 }
-                double k = 0.5 * f + 0.5 * force(c, seg, ns, y, xp, g);
-                z.x += c.B * z.v + c.C * k + ex;
-                z.v = c.a * z.v + c.q * k + ev;
-                z.cv += c.B * z.d + c.C * k;
-                z.d = c.a * z.d + c.q * k;
+                const float k = 0.5f * f + 0.5f * force(c, seg, ns, y, xp, g);
+                z.x += double(B * v + C * k + ex);
+                z.v = a * v + q * k + ev;
+                z.cv += double(B * d + C * k);
+                z.d = a * d + q * k;
             } else {
-                double ex = c.xx * curand_normal_double(&r), xp = z.x + c.h * f + ex;
+                const float ex = float(c.xx) * curand_normal(&r);
+                const double xp = z.x + double(float(c.h) * f + ex);
                 if (!isfinite(xp)) {
                     atomicExch(invalid, 1);
                     return;
                 }
-                double dx = c.h * (0.5 * f + 0.5 * force(c, seg, ns, y, xp, g));
-                z.x += dx + ex;
-                z.cv += dx;
+                const float dx = float(c.h) * (0.5f * f + 0.5f * force(c, seg, ns, y, xp, g));
+                z.x += double(dx) + double(ex);
+                z.cv += double(dx);
             }
             if (!isfinite(z.x) || !isfinite(z.v) || !isfinite(z.cv) || !isfinite(z.d)) {
                 atomicExch(invalid, 1);
@@ -161,7 +165,7 @@ __global__ void evolve(Config c, const Segment *seg, std::size_t ns, const doubl
         if (n > 1024) throw std::invalid_argument("CUDA batch too large");
         if (!h.c.stochastic) h.factors.upload(factors, n);
         check(cudaMemset(h.invalid.p, 0, sizeof(int)));
-        evolve<<<(h.n - 1) / 128 + 1,128>>>(h.c, h.segments.p, h.ns, h.samples.p, h.particles.p,
+        evolve<<<(h.n - 1) / 256 + 1,256>>>(h.c, h.segments.p, h.ns, h.samples.p, h.particles.p,
                                             h.rng.p, h.mod.p, h.n, h.factors.p, n, first, burn, h.invalid.p);
         check(cudaGetLastError());
         int bad = 0;

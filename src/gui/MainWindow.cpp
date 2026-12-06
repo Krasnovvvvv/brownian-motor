@@ -1481,6 +1481,9 @@ void MainWindow::create_interface_() {
 
     cuda_check_ = new QCheckBox("Use CUDA", simulation_group);
     simulation_group_layout->addWidget(cuda_check_);
+    connect(cuda_check_, &QCheckBox::toggled, workers_spin_, [this](bool enabled) {
+        workers_spin_->setEnabled(!enabled);
+    });
 #ifdef BM_CUDA
     connect(cuda_check_, &QCheckBox::toggled, this, [this](bool enabled) {
         if (!enabled) return;
@@ -3465,7 +3468,12 @@ void MainWindow::set_running_state_(bool is_running) {
     particles_spin_->setEnabled(!is_running);
     burn_in_spin_->setEnabled(!is_running);
     seed_spin_->setEnabled(!is_running);
-    workers_spin_->setEnabled(!is_running);
+    workers_spin_->setEnabled(!is_running && !cuda_check_->isChecked());
+    cuda_check_->setEnabled(!is_running
+#ifndef BM_CUDA
+        && false
+#endif
+    );
 
     update_potential_controls_(
         is_running
