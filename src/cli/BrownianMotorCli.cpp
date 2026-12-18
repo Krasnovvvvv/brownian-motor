@@ -8,6 +8,9 @@
 #include <QCommandLineParser>
 #include <QDateTime>
 #include <QFile>
+#include <QDir>
+#include <QSaveFile>
+#include <vector>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QTextStream>
@@ -65,6 +68,7 @@ int main(int argc, char **argv) {
     option("legacy-amplitude", "Legacy modulation amplitude", "1");
     option("legacy-epsilon", "Legacy modulation correlation time", "0.1");
     option("legacy-alpha", "Legacy modulation alpha", "-0.3333333333333333");
+    option("trajectory-dir", "Save ensemble mean position CSV in this directory.");
     p.process(app);
     auto get = [&](const char *key) { return p.value(QString::fromLatin1(key)); };
     auto has = [&](const char *key) { return p.isSet(QString::fromLatin1(key)); };
@@ -97,7 +101,7 @@ int main(int argc, char **argv) {
     try {
         if (!p.positionalArguments().isEmpty()) fail("Unexpected positional arguments. Use --help.");
         SimulationRequest r;
-        r.interactive_mode = false;
+        r.interactive_mode = has("trajectory-dir");
         const auto device = get("device"), precision = get("precision"), dyn = get("dynamics");
         if (device != "cpu" && device != "gpu") fail("--device: expected cpu or gpu");
         r.use_cuda = device == "gpu";
@@ -186,8 +190,9 @@ int main(int argc, char **argv) {
             if (!parsed.is_success()) fail(parsed.error_message);
             r.potential_definition = *parsed.definition;
             auto &definition = *r.potential_definition;
-            if (r.use_cuda && (!definition.profile.periodic || force == "exact")) fail(
-                "GPU requires a periodic potential and lookup force");
+            if (r.use_cuda && (!definition.profile.periodic || force == "exact"))
+                fail(
+                    "GPU requires a periodic potential and lookup force");
             r.use_lookup_table = force == "lookup" || r.use_cuda;
             if (r.use_lookup_table && !definition.profile.periodic) fail("Lookup force requires a periodic potential");
             for (const auto &d: definition.parameters) r.potential_parameter_values[d.id] = d.default_value;
@@ -206,14 +211,16 @@ int main(int argc, char **argv) {
                     }
                 if (!found) fail("Unknown potential parameter: " + entry);
             }
-            for (const auto &[key,value]: r.potential_parameter_values) params.insert(
-                QString::fromStdString(key), value);
+            for (const auto &[key,value]: r.potential_parameter_values)
+                params.insert(
+                    QString::fromStdString(key), value);
             ExpressionEvaluator evaluator{definition, r.potential_parameter_values};
             if (const auto e = check_potential_derivative(definition, evaluator)) fail(QString::fromStdString(*e));
         } else if (has("param") || force == "lookup") fail("--param and lookup require --potential");
         if (!log.open(QIODevice::WriteOnly | QIODevice::Append)) fail("Cannot open JSONL: " + log.errorString());
         QJsonObject config{
-            {"mode",QStringLiteral("fast")}, {"device", device}, {"dynamics", dynamics_to_json(r.dynamics)},
+            {"mode", r.interactive_mode ? QStringLiteral("interactive") : QStringLiteral("fast")}, {"device", device},
+            {"dynamics", dynamics_to_json(r.dynamics)},
             {"initial_position_distribution", initial_position_to_json(r.initial_positions, r.x0)},
             {"modulation", modulation}, {"potential_parameters", params}, {"v1", r.v1}, {"v2", r.v2},
             {"particles", static_cast<qint64>(r.n_particles)}, {"seed", static_cast<qint64>(r.seed)},
@@ -227,6 +234,14 @@ int main(int argc, char **argv) {
         }
         if (r.use_cuda) config.insert("precision_requested", precision);
         else config.insert("requested_workers", static_cast<qint64>(r.requested_workers));
+        QString csvPath;
+        if (r.interactive_mode) {
+            if (get("trajectory-dir").trimmed().isEmpty()) fail("Empty --trajectory-dir");
+            QDir dir(get("trajectory-dir"));
+            if (!QDir().mkpath(dir.absolutePath())) fail("Cannot create trajectory directory");
+            csvPath = dir.absoluteFilePath(id + QStringLiteral(".trajectory.csv"));
+            config.insert("trajectory_requested", true);
+        }
         started = true;
         event("simulation_started", config);
         if (!log_ok) fail("Cannot write JSONL");
@@ -235,6 +250,18 @@ int main(int argc, char **argv) {
         SimulationWorker worker(r, stop);
         QJsonObject stats;
         int status = 1;
+        struct Point {
+            qulonglong step;
+            double time;
+            double mean;
+        };
+        std::vector<Point> points;
+        if (r.interactive_mode) {
+            QObject::connect(&worker, &SimulationWorker::progress_updated, &app,
+                             [&](qulonglong step, qulonglong, double time, double mean, double) {
+                                 points.push_back({step, time, mean});
+                             });
+        }
         QObject::connect(&worker, &SimulationWorker::profile_prepared, &app,
                          [&](const QString &backend, qulonglong intervals, double seconds) {
                              out << "Force backend: " << backend << "; lookup intervals: " << intervals <<
@@ -273,8 +300,10 @@ int main(int argc, char **argv) {
                                  {"throughput_million_updates_per_second", throughput}
                              };
                              if (!r.use_cuda) data.insert("workers_used", static_cast<qint64>(workers));
-                             for (const auto &key: {"compute_backend", "cuda_device", "cuda_precision"}) if (stats.
-                                 contains(key)) data.insert(key, stats.value(key));
+                             for (const auto &key: {"compute_backend", "cuda_device", "cuda_precision"})
+                                 if (stats.
+                                     contains(key))
+                                     data.insert(key, stats.value(key));
                              event("simulation_completed", data);
                              status = 0;
                              out << "Completed: raw velocity = " << v << "; <x_final> = " << x << "; time = " << seconds
@@ -288,6 +317,49 @@ int main(int argc, char **argv) {
         if (!log_ok) {
             err << "JSONL write failed" << Qt::endl;
             return 3;
+        }
+        if (status == 0 && r.interactive_mode) {
+            auto save = [&]() -> QString {
+                if (stats.value("cancelled").toBool()) return QStringLiteral("Run cancelled");
+                if (points.empty()) return QStringLiteral("Solver emitted no trajectory points");
+                QSaveFile file(csvPath);
+                if (!file.open(QIODevice::WriteOnly)) return file.errorString();
+                auto put = [&](const QByteArray &line) { return file.write(line) == line.size(); };
+                if (!put("step,time,mean_x\n")) return file.errorString();
+                qulonglong previous = 0;
+                double lastTime = 0;
+                for (const auto &pt: points) {
+                    if (pt.step <= previous || pt.time <= lastTime || !std::isfinite(pt.time) || !
+                        std::isfinite(pt.mean))
+                        return QStringLiteral("Invalid trajectory point order or value");
+                    const auto line = QByteArray::number(pt.step) + ',' + QByteArray::number(pt.time, 'g', 17)
+                                      + ',' + QByteArray::number(pt.mean, 'g', 17) + '\n';
+                    if (!put(line)) return file.errorString();
+                    previous = pt.step;
+                    lastTime = pt.time;
+                }
+                if (!file.commit()) return file.errorString();
+                return {};
+            };
+            const auto error = save();
+            if (!error.isEmpty()) {
+                event("trajectory_failed", {{"error", error}});
+                err << "Trajectory export failed: " << error << Qt::endl;
+                return 4;
+            }
+            const QDir base(QFileInfo(log.fileName()).absolutePath());
+            event("trajectory_saved", {
+                      {"path", base.relativeFilePath(csvPath)},
+                      {"format",QStringLiteral("csv")}, {"trajectory_schema_version", 1},
+                      {"points", static_cast<qint64>(points.size())},
+                      {"first_step", static_cast<qint64>(points.front().step)},
+                      {"last_step", static_cast<qint64>(points.back().step)}
+                  });
+            if (!log_ok) {
+                err << "JSONL write failed after CSV export: " << csvPath << Qt::endl;
+                return 3;
+            }
+            out << "Trajectory: " << csvPath << Qt::endl;
         }
         return status;
     } catch (const std::exception &e) {
