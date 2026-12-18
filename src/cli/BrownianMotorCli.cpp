@@ -12,6 +12,8 @@
 #include <QSaveFile>
 #include <vector>
 #include <QFileInfo>
+#include <QCryptographicHash>
+#include <QTemporaryDir>
 #include <QJsonDocument>
 #include <QTextStream>
 #include <QUuid>
@@ -185,10 +187,38 @@ int main(int argc, char **argv) {
         const auto force = get("force");
         if (force != "auto" && force != "exact" && force != "lookup") fail("Invalid --force");
         QJsonObject params;
+        QString potentialHash, potentialSnapshot;
+        QTemporaryDir potentialInput;
+
         if (has("potential")) {
-            auto parsed = PotentialConfigParser::parse_file(get("potential"));
+            QFile input(get("potential"));
+            if (!input.open(QIODevice::ReadOnly)) fail(input.errorString());
+            const auto bytes = input.read(1048577);
+            if (input.error() != QFileDevice::NoError) fail(input.errorString());
+            if (bytes.size() > 1048576) fail("Potential exceeds 1 MiB");
+            if (!potentialInput.isValid()) fail("Cannot create private potential snapshot directory");
+            const auto name = QFileInfo(get("potential")).fileName();
+            const auto parsePath = QDir(potentialInput.path()).filePath(name);
+            auto save = [&](const QString &path) {
+                QSaveFile file(path);
+                if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+                    fail("Cannot save potential snapshot: " + file.errorString());
+            };
+            save(parsePath);
+            auto parsed = PotentialConfigParser::parse_file(parsePath);
             if (!parsed.is_success()) fail(parsed.error_message);
             r.potential_definition = *parsed.definition;
+            r.potential_definition->source_file_path = QFileInfo(get("potential")).absoluteFilePath().toStdString();
+            potentialHash = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+            const QDir base(QFileInfo(log.fileName()).absolutePath());
+            if (!base.mkpath("potentials")) fail("Cannot create potential archive directory");
+            potentialSnapshot = QStringLiteral("potentials/") + potentialHash + QStringLiteral(".bmpotential");
+            const auto archive = base.filePath(potentialSnapshot);
+            if (QFileInfo::exists(archive)) {
+                QFile existing(archive);
+                if (!existing.open(QIODevice::ReadOnly) || existing.read(1048577) != bytes)
+                    fail("Existing potential snapshot does not match hash");
+            } else save(archive);
             auto &definition = *r.potential_definition;
             if (r.use_cuda && (!definition.profile.periodic || force == "exact"))
                 fail(
@@ -229,6 +259,8 @@ int main(int argc, char **argv) {
             {"lookup_intervals", static_cast<qint64>(r.use_lookup_table ? r.lookup_intervals : 0)}
         };
         if (r.potential_definition) {
+            config.insert("potential_sha256", potentialHash);
+            config.insert("potential_snapshot", potentialSnapshot);
             config.insert("potential_path", QFileInfo(get("potential")).absoluteFilePath());
             config.insert("potential_id", QString::fromStdString(r.potential_definition->id));
         }
