@@ -164,7 +164,9 @@ private:
     QComboBox *mode_combo_{nullptr};
     DynamicsPanel *dynamics_panel_{nullptr};
     QCheckBox *lookup_table_check_{nullptr};
-    QCheckBox *cuda_check_{nullptr};
+    QComboBox *compute_device_combo_{nullptr};
+    QComboBox *precision_combo_{nullptr};
+    bool cpu_approximate_force_{false};
 
     QPushButton *run_button_{nullptr};
     QPushButton *cancel_button_{nullptr};

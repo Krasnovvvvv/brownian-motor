@@ -11,10 +11,15 @@ namespace bm_cuda {
         bool constant;
     };
 
+    enum class Precision { Mixed, Double };
+
+    inline constexpr int block_size = 256;
+
     struct Config {
         double period, v1, v2, h, a, q, B, C, vx, vy, xx, xy;
         bool inertial, piecewise, stochastic;
         double paa, pbb, stationary, fa, fb;
+        Precision precision = Precision::Mixed;
     };
 
     struct Particle {

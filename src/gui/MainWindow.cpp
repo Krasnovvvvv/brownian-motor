@@ -1,3 +1,6 @@
+#include <QSignalBlocker>
+#include <QStandardItemModel>
+#include <QSettings>
 // INERTIAL_EXPONENTIAL_V1
 // INITIAL_POSITION_DISTRIBUTIONS_V1
 #include "gui/MainWindow.h"
@@ -1411,7 +1414,56 @@ void MainWindow::create_interface_() {
     dynamics_panel_ = new DynamicsPanel{simulation_content};
     execution_form->addRow(dynamics_panel_);
     execution_form->addRow("Seed", seed_spin_);
-    execution_form->addRow("Workers", workers_spin_);
+    auto *device_form = execution_form;
+    compute_device_combo_ = new QComboBox;
+    compute_device_combo_->addItem("CPU", false);
+    compute_device_combo_->addItem("GPU", true);
+    precision_combo_ = new QComboBox;
+    precision_combo_->addItem("float", false);
+    precision_combo_->addItem("double", true);
+    precision_combo_->setToolTip("float uses mixed FP32/FP64; double uses FP64.");
+    auto *gpu = qobject_cast<QStandardItemModel *>(compute_device_combo_->model())->item(1);
+    gpu->setEnabled(false);
+#ifdef BM_CUDA
+    try {
+        gpu->setToolTip(QString::fromStdString(bm_cuda::device()));
+        gpu->setEnabled(true);
+    } catch (const std::exception &e) {
+        gpu->setToolTip(QString::fromUtf8(e.what()));
+    }
+#else
+    gpu->setToolTip("This build has no CUDA support.");
+#endif
+    QString cpu_name;
+#ifdef Q_OS_WIN
+    const QSettings cpu_info(
+        QStringLiteral("HKEY_LOCAL_MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
+        QSettings::NativeFormat);
+    cpu_name = cpu_info.value(QStringLiteral("ProcessorNameString")).toString().simplified();
+#endif
+    compute_device_combo_->setItemData(0, cpu_name.isEmpty()
+                                              ? QStringLiteral("CPU model unavailable")
+                                              : cpu_name, Qt::ToolTipRole);
+    const auto refresh_device_tooltip = [this] {
+        compute_device_combo_->setToolTip(
+            compute_device_combo_->currentData(Qt::ToolTipRole).toString());
+    };
+    connect(compute_device_combo_, &QComboBox::currentIndexChanged,
+            this, refresh_device_tooltip);
+    refresh_device_tooltip();
+    device_form->addRow("Compute device", compute_device_combo_);
+    device_form->addRow("Workers", workers_spin_);
+    device_form->addRow("Precision", precision_combo_);
+    device_form->setRowVisible(precision_combo_, false);
+    connect(compute_device_combo_, &QComboBox::currentIndexChanged, this, [this, device_form] {
+        const bool gpu_selected = compute_device_combo_->currentData().toBool();
+        device_form->setRowVisible(workers_spin_, !gpu_selected);
+        device_form->setRowVisible(precision_combo_, gpu_selected);
+        update_potential_controls_(false);
+    });
+    connect(lookup_table_check_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!compute_device_combo_->currentData().toBool()) cpu_approximate_force_ = checked;
+    });
 
     auto *timing_form = make_simulation_subgroup();
 
@@ -1479,25 +1531,6 @@ void MainWindow::create_interface_() {
         simulation_scroll_area
     );
 
-    cuda_check_ = new QCheckBox("Use CUDA", simulation_group);
-    simulation_group_layout->addWidget(cuda_check_);
-    connect(cuda_check_, &QCheckBox::toggled, workers_spin_, [this](bool enabled) {
-        workers_spin_->setEnabled(!enabled);
-    });
-#ifdef BM_CUDA
-    connect(cuda_check_, &QCheckBox::toggled, this, [this](bool enabled) {
-        if (!enabled) return;
-        try {
-            cuda_check_->setToolTip(QString::fromStdString(bm_cuda::device()));
-        } catch (const std::exception &e) {
-            cuda_check_->setChecked(false);
-            QMessageBox::warning(this, "CUDA unavailable", QString::fromUtf8(e.what()));
-        }
-    });
-#else
-    cuda_check_->setEnabled(false);
-    cuda_check_->setToolTip("This build has no CUDA support");
-#endif
 
     parameters_layout->addWidget(
         simulation_group, 1
@@ -1864,10 +1897,10 @@ SimulationRequest MainWindow::request_from_controls_() const {
         .batch_steps = 3'500,
         .cancellation_check_steps = 4'096,
         .interactive_mode = interactive_mode,
-        .use_cuda = cuda_check_->isChecked(),
-
-        .use_lookup_table =
-        lookup_table_check_->isChecked(),
+        .use_cuda = compute_device_combo_->currentData().toBool(),
+        .cuda_double = precision_combo_->currentData().toBool(),
+        .use_lookup_table = active_potential_definition_ && active_potential_definition_->profile.periodic
+                            && (compute_device_combo_->currentData().toBool() || cpu_approximate_force_),
 
         .lookup_intervals = 16'384,
 
@@ -2487,11 +2520,9 @@ void MainWindow::start_simulation_() {
                 .arg(throughput, 0, 'f', 3)
             );
 
-            workers_value_label_->setText(
-                QString::number(
-                    static_cast<qulonglong>(workers)
-                )
-            );
+            workers_value_label_->setText(request.use_cuda
+                                              ? QStringLiteral("—")
+                                              : QString::number(static_cast<qulonglong>(workers)));
 
             const bool was_cancelled =
                     cancellation_source_ &&
@@ -2508,7 +2539,7 @@ void MainWindow::start_simulation_() {
 
             append_log_(
                 QString(
-                    "Completed: velocity = %1, "
+                    "Completed: raw velocity = %1, "
                     "<x_final> = %2, "
                     "time = %3, "
                     "throughput = %4 M updates/s"
@@ -2536,11 +2567,8 @@ void MainWindow::start_simulation_() {
                 )
             );
 
-            log_experiment_event_(
-                was_cancelled
-                    ? "simulation_cancelled"
-                    : "simulation_completed",
-                QJsonObject{
+            {
+                auto event_data = QJsonObject{
                     {
                         "mode",
                         request.interactive_mode
@@ -2599,8 +2627,20 @@ void MainWindow::start_simulation_() {
                             )
                             : QJsonValue{0}
                     }
+                };
+                event_data.insert("compute_backend", request.use_cuda ? QStringLiteral("cuda") : QStringLiteral("cpu"));
+                if (request.use_cuda) {
+                    event_data.remove("workers_used");
+                    event_data.insert("cuda_precision",
+                                      request.cuda_double ? QStringLiteral("fp64") : QStringLiteral("mixed_fp32_fp64"));
+                    event_data.insert("cuda_block_size", 256);
                 }
-            );
+                log_experiment_event_(
+                    was_cancelled
+                        ? "simulation_cancelled"
+                        : "simulation_completed",
+                    event_data);
+            }
 
             if (request.interactive_mode) {
                 trend_info_label_->setText(
@@ -2644,9 +2684,8 @@ void MainWindow::start_simulation_() {
                 .arg(message)
             );
 
-            log_experiment_event_(
-                "simulation_failed",
-                QJsonObject{
+            {
+                auto event_data = QJsonObject{
                     {
                         "mode",
                         request.interactive_mode
@@ -2679,8 +2718,16 @@ void MainWindow::start_simulation_() {
                         "seed",
                         static_cast<qint64>(request.seed)
                     }
+                };
+                event_data.insert("compute_backend", request.use_cuda ? QStringLiteral("cuda") : QStringLiteral("cpu"));
+                if (request.use_cuda) {
+                    event_data.insert("cuda_precision",
+                                      request.cuda_double ? QStringLiteral("fp64") : QStringLiteral("mixed_fp32_fp64"));
                 }
-            );
+                log_experiment_event_(
+                    "simulation_failed",
+                    event_data);
+            }
 
             simulation_completed_ = false;
 
@@ -2740,7 +2787,7 @@ void MainWindow::start_simulation_() {
     final_x_value_label_->setText("Running...");
     elapsed_value_label_->setText("Running...");
     throughput_value_label_->setText("Running...");
-    workers_value_label_->setText("Running...");
+    workers_value_label_->setText(request.use_cuda ? QStringLiteral("—") : QStringLiteral("Running..."));
 
     status_label_->setText(
         request.interactive_mode
@@ -2751,7 +2798,7 @@ void MainWindow::start_simulation_() {
     append_log_(
         QString{
             "Run started: mode = %1, particles = %2, "
-            "T = %3, dt = %4, seed = %5, workers = %6"
+            "T = %3, dt = %4, seed = %5%6"
         }
         .arg(
             request.interactive_mode
@@ -2766,15 +2813,13 @@ void MainWindow::start_simulation_() {
         .arg(request.total_time, 0, 'g', 12)
         .arg(request.dt, 0, 'g', 12)
         .arg(request.seed)
-        .arg(
-            request.requested_workers == 0
-                ? QString{"auto"}
-                : QString::number(
-                    static_cast<qulonglong>(
-                        request.requested_workers
-                    )
-                )
-        )
+        .arg(request.use_cuda
+                 ? QStringLiteral(", backend = CUDA, precision = %1").arg(
+                     request.cuda_double ? QStringLiteral("fp64") : QStringLiteral("mixed_fp32_fp64"))
+                 : QStringLiteral(", backend = CPU, workers = %1").arg(
+                     request.requested_workers == 0
+                         ? QStringLiteral("auto")
+                         : QString::number(static_cast<qulonglong>(request.requested_workers))))
     );
 
     append_log_(
@@ -2814,9 +2859,8 @@ void MainWindow::start_simulation_() {
         )
     );
 
-    log_experiment_event_(
-        "simulation_started",
-        QJsonObject{
+    {
+        auto event_data = QJsonObject{
             {
                 "mode",
                 request.interactive_mode
@@ -2902,8 +2946,17 @@ void MainWindow::start_simulation_() {
                         : 0
                 )
             }
+        };
+        event_data.insert("compute_backend", request.use_cuda ? QStringLiteral("cuda") : QStringLiteral("cpu"));
+        if (request.use_cuda) {
+            event_data.remove("requested_workers");
+            event_data.insert("cuda_precision",
+                              request.cuda_double ? QStringLiteral("fp64") : QStringLiteral("mixed_fp32_fp64"));
         }
-    );
+        log_experiment_event_(
+            "simulation_started",
+            event_data);
+    }
 
     set_running_state_(true);
 
@@ -3468,12 +3521,9 @@ void MainWindow::set_running_state_(bool is_running) {
     particles_spin_->setEnabled(!is_running);
     burn_in_spin_->setEnabled(!is_running);
     seed_spin_->setEnabled(!is_running);
-    workers_spin_->setEnabled(!is_running && !cuda_check_->isChecked());
-    cuda_check_->setEnabled(!is_running
-#ifndef BM_CUDA
-        && false
-#endif
-    );
+    workers_spin_->setEnabled(!is_running);
+    compute_device_combo_->setEnabled(!is_running);
+    precision_combo_->setEnabled(!is_running);
 
     update_potential_controls_(
         is_running
@@ -3686,14 +3736,17 @@ void MainWindow::update_potential_controls_(
             active_potential_definition_.has_value() &&
             active_potential_definition_->profile.periodic;
 
-    lookup_table_check_->setEnabled(
-        !is_running &&
-        lookup_available
-    );
-
-    if (!lookup_available) {
-        lookup_table_check_->setChecked(false);
-    }
+    const bool gpu_selected = compute_device_combo_->currentData().toBool();
+    const bool incompatible = gpu_selected && active_potential_definition_ && !active_potential_definition_->profile.
+                              periodic;
+    const QSignalBlocker blocker(lookup_table_check_);
+    lookup_table_check_->setChecked(lookup_available && (gpu_selected || cpu_approximate_force_));
+    lookup_table_check_->setEnabled(!is_running && lookup_available && !gpu_selected);
+    lookup_table_check_->setToolTip(gpu_selected && lookup_available
+                                        ? "Required on GPU for loaded periodic potentials."
+                                        : "Use a precomputed spatial derivative table for a loaded periodic potential.");
+    run_button_->setToolTip(incompatible ? "Select CPU for a non-periodic potential." : "");
+    if (incompatible) run_button_->setEnabled(false);
 }
 
 void MainWindow::load_potential_file_(

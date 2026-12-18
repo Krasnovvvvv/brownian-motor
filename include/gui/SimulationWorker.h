@@ -56,6 +56,7 @@ struct SimulationRequest final {
 
     bool interactive_mode{false};
     bool use_cuda{false};
+    bool cuda_double{false};
 
     /*
     * Approximate derivative evaluation for periodic

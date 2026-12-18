@@ -160,6 +160,7 @@ void SimulationWorker::run() {
         ) -> EnsembleResult {
 #ifdef BM_CUDA
             bm_cuda::Config gpu_config{};
+            gpu_config.precision = request_.cuda_double ? bm_cuda::Precision::Double : bm_cuda::Precision::Mixed;
             std::vector<bm_cuda::Segment> gpu_rows;
             std::vector<double> gpu_samples;
             if (request_.use_cuda) {
@@ -537,7 +538,8 @@ void SimulationWorker::run() {
         statistics.insert("compute_backend", QStringLiteral("cpu"));
         if (request_.use_cuda) {
             statistics.insert("compute_backend", QStringLiteral("cuda"));
-            statistics.insert("cuda_precision", QStringLiteral("mixed_fp32_fp64"));
+            statistics.insert("cuda_precision",
+                              request_.cuda_double ? QStringLiteral("fp64") : QStringLiteral("mixed_fp32_fp64"));
             statistics.insert("cuda_device", QString::fromStdString(cuda_device));
         }
         statistics.insert("dynamics", dynamics_to_json(request_.dynamics));
@@ -670,7 +672,7 @@ void SimulationWorker::run() {
             result.mean_x_final,
             elapsed_seconds,
             throughput,
-            workers
+            request_.use_cuda ? 0 : workers
         );
     } catch (const std::exception &exception) {
         emit failed(
