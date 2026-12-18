@@ -369,3 +369,28 @@ target_sources(brownian-motor PRIVATE
     include/gui/DynamicsPanel.h
     src/gui/DynamicsPanel.cpp
 )
+
+# Headless Brownian Motor CLI
+option(BM_BUILD_CLI "Build the fast console frontend" ON)
+if(BM_BUILD_CLI)
+    find_package(Threads REQUIRED)
+    add_executable(brownian-motor-cli
+        src/cli/BrownianMotorCli.cpp
+        include/gui/SimulationWorker.h
+        src/gui/SimulationWorker.cpp
+        src/core/ExpressionEvaluator.cpp
+        src/core/PotentialConfigParser.cpp
+        src/core/PotentialDerivativeCheck.cpp
+    )
+    set_target_properties(brownian-motor-cli PROPERTIES
+        WIN32_EXECUTABLE OFF AUTOMOC ON AUTOUIC OFF AUTORCC OFF)
+    target_include_directories(brownian-motor-cli PRIVATE include "${EXPRTK_INCLUDE_DIR}")
+    target_link_libraries(brownian-motor-cli PRIVATE Qt6::Core Threads::Threads)
+    if(BM_ENABLE_CUDA)
+        target_link_libraries(brownian-motor-cli PRIVATE bm-cuda)
+        target_compile_definitions(brownian-motor-cli PRIVATE BM_CUDA=1)
+    endif()
+    if(MSVC)
+        set_property(SOURCE src/cli/BrownianMotorCli.cpp APPEND PROPERTY COMPILE_OPTIONS /utf-8)
+    endif()
+endif()
